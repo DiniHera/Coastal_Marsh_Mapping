@@ -1,0 +1,429 @@
+//==============================================================
+// Add basin and Locations as map layers
+//==============================================================
+Map.addLayer(MadampeBasin, {}, 'MadampeBasin');
+Map.addLayer(F3_Marsh, {}, 'F3_Marsh');
+//Map.addLayer(F3_Cinnamon, {}, 'F3_Cinnamon');
+//Map.addLayer(F3_JustObserved, {}, 'F3_JustObserved');
+Map.addLayer(gmw, {}, 'Mangrove Extent');
+
+//==============================================================
+// PREPARING AOI BY INTERSECTION OF BUFFER AND BASIN
+//==============================================================
+//Adding the 5km buffer
+var coastalBuffer = Coastline.buffer(6000);
+//Map.addLayer(coastalBuffer, {color: 'red'}, '5 km Buffer');
+
+//Define AOI
+var AOI = coastalBuffer.intersection(MadampeBasin.geometry());
+//Map.addLayer(AOI, {color: 'white'}, 'AOI');
+
+//==============================================================
+// PROCESSING IMAGE COLLECTION
+//==============================================================
+var image = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(AOI)
+  .filterDate('2025-06-01', '2025-12-31')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 10))
+  .median()
+  .clip(AOI);
+
+//==============================================================
+// ADD BANDS
+//==============================================================
+var scaledBands = image.select([
+  'B2',
+  'B3',
+  'B4',
+  'B5',
+  'B8',
+  'B11',
+  'B12'
+]).divide(10000);
+
+//==============================================================
+// Prepare false and true colour composites
+//==============================================================
+//Map.addLayer(scaledBands,{bands: ['B4', 'B3', 'B2'],min: 0,max: 0.3},'RGB Composite');
+//Map.addLayer(scaledBands,{bands: ['B8', 'B4', 'B3'],min: 0,max: 0.3},'False Colour Composite');
+
+//==============================================================
+// ADDING SPECTRAL INDICES
+//==============================================================
+// NDVI- Normalized Differece Vegetation Index
+var ndvi = image.normalizedDifference(
+  ['B8', 'B4']
+).rename('NDVI');
+
+// NDWI- Normalized Differece Water Index
+var ndwi = image.normalizedDifference(
+  ['B3', 'B8']
+).rename('NDWI');
+
+// MNDWI- Mean Normalized Differece Water Index
+var mndwi = image.normalizedDifference(
+  ['B3', 'B11']
+).rename('MNDWI');
+
+// SAVI- Soil Adjusted Vegetation Index
+var savi = image.expression(
+  '((NIR-RED)*(1+0.5))/(NIR+RED+0.5)',
+  {
+    NIR: image.select('B8').divide(10000),
+    RED: image.select('B4').divide(10000)
+  }
+).rename('SAVI');
+
+// NDRE- Normalized Differece Red Edge Index
+var ndre = image.normalizedDifference(
+  ['B8', 'B5']
+).rename('NDRE');
+
+// AWEI- Automated Water Extraction Index
+var awei = image.expression(
+  '4*(GREEN-SWIR1)-(0.25*NIR+2.75*SWIR2)',
+  {
+    GREEN: image.select('B3').divide(10000),
+    NIR: image.select('B8').divide(10000),
+    SWIR1: image.select('B11').divide(10000),
+    SWIR2: image.select('B12').divide(10000)
+  }
+).rename('AWEI');
+
+// NDMI- Normalized Differece Moisture Index
+var ndmi = image.normalizedDifference(
+  ['B8', 'B11']
+).rename('NDMI');
+
+//==============================================================
+// ADD SCALED (divide 10000) BANDS AND PREPARE PREDICTOR IMAGE
+//==============================================================
+var predictorImage = scaledBands
+  .addBands(ndvi)
+  .addBands(ndwi)
+  .addBands(mndwi)
+  .addBands(savi)
+  .addBands(ndre)
+  .addBands(awei)
+  .addBands(ndmi);
+
+
+print(
+  'Predictor Bands',
+  predictorImage.bandNames()
+);
+
+//==============================================================
+// ASSIGN TRAINING CLASSES
+//==============================================================
+var gmPolygons = GrassyMarsh.map(function(f){
+  return f.set('class',0);});
+
+var maPolygons = MangroveAssociates.map(function(f){
+  return f.set('class',1);});
+
+var mePolygons = MarshEdges.map(function(f){
+  return f.set('class',2);});
+
+var blPolygons = BareLand.map(function(f){
+  return f.set('class',3);});
+
+var tvPolygons = TerrestrialVegetation.map(function(f){
+  return f.set('class',4);});
+
+var buPolygons = BuildUp.map(function(f){
+  return f.set('class',5);});
+
+var wPolygons = Water.map(function(f){
+  return f.set('class',6);});
+
+//==============================================================
+// Merge Training Data
+//==============================================================
+var trainingData = gmPolygons
+  .merge(maPolygons)
+  .merge(mePolygons)
+  .merge(blPolygons)
+  .merge(tvPolygons)
+  .merge(buPolygons)
+  .merge(wPolygons);
+
+Map.addLayer(trainingData,{},'Training Polygons');
+
+//==============================================================
+// EXTRACT PIXEL VALUES AND TAKE COUNTS OF EACH CLASS
+//==============================================================
+// Extract Pixel Values
+var samples = predictorImage.sampleRegions({
+  collection: trainingData,
+  properties: ['class'],
+  scale: 10,
+  geometries: true
+});
+
+print('Sample Count',samples.size());
+print('Class Histogram',
+      samples.aggregate_histogram('class'));
+
+//==============================================================
+// SPLIT TRAINING DATA INTO TRAINING AND VALIDATION 
+//==============================================================
+var samplesRandom =
+  samples.randomColumn('random');
+
+var trainingSet =
+  samplesRandom.filter(
+    ee.Filter.lt('random',0.7)
+  );
+
+var validationSet =
+  samplesRandom.filter(
+    ee.Filter.gte('random',0.7)
+  );
+
+//==============================================================
+// ADDING THE CLASSIFIER (Random Forest)
+//==============================================================
+var classifier =
+  ee.Classifier.smileRandomForest({
+    numberOfTrees: 200,
+    variablesPerSplit: null,
+    minLeafPopulation: 1,
+    bagFraction: 0.7,
+    seed: 42
+  }).train({
+    features: trainingSet,
+    classProperty: 'class',
+    inputProperties:
+      predictorImage.bandNames()
+  });
+  
+  var importance =
+  ee.Dictionary(
+    classifier.explain().get('importance')
+  );
+
+  
+//==============================================================
+// CLASSIFY PREDICTOR IMAGE BY CLASSIFIER
+//==============================================================
+var classified =
+  predictorImage.classify(classifier);
+
+//==============================================================
+// AREA CALCULATION (hectares)
+//==============================================================
+// Pixel area in hectares
+var pixelArea = ee.Image.pixelArea().divide(10000);
+
+// Add class band
+var img = pixelArea.addBands(classified.rename('class'));
+
+// Sum area per class
+var stats = img.reduceRegion({
+  reducer: ee.Reducer.sum().group({
+    groupField: 1,
+    groupName: 'class'
+  }),
+  geometry: AOI,
+  scale: 10,
+  maxPixels: 1e13
+});
+
+// Extract groups
+var groups = ee.List(stats.get('groups'));
+
+// Print clean output
+print('CLASS - AREA (ha):', groups);
+
+// Convert area results to feature collection
+var areaTable = ee.FeatureCollection(
+  groups.map(function(group){
+    group = ee.Dictionary(group);
+    return ee.Feature(null,{
+      Basin: 'MadampeBasin',
+      Class: group.get('class'),
+      Area_ha: group.get('sum')
+    });
+  })
+);
+
+print(areaTable);
+
+// Export area table
+Export.table.toDrive({
+  collection: areaTable,
+  description: 'MadampeBasin_Area_Statistics',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV'
+});
+
+//==============================================================
+// ACCURACY ASSESMENT
+//==============================================================
+var validated =
+  validationSet.classify(classifier);
+
+var confusionMatrix =
+  validated.errorMatrix(
+    'class',
+    'classification'
+  );
+
+print('Confusion Matrix',
+      confusionMatrix);
+
+print('Overall Accuracy',
+      confusionMatrix.accuracy());
+
+print('Kappa',
+      confusionMatrix.kappa());
+
+print('Producer Accuracy',
+      confusionMatrix.producersAccuracy());
+
+print('User Accuracy',
+      confusionMatrix.consumersAccuracy());
+
+//==============================================================
+// DISPLAY FINAL CLASSIFIED IMAGE
+//==============================================================
+Map.centerObject(AOI,11);
+
+Map.addLayer(
+  classified,
+  {
+    min: 0,
+    max: 6,
+    palette: [
+      '#f60000',      // Grassy marsh
+      'white',     // Mangrove Associates
+      '#66ffe6',   // Marsh Edges
+      '#ffda02',    // Bare Land
+      '#2cc301',    // Terrestrial vegetation
+      '#1c0000',    // Buildup areas
+      '#006cff',    // Water
+    ]
+  },
+  'Madampe Classified Image'
+);
+
+//==============================================================
+// ADD LEGEND
+//==============================================================
+var legend = ui.Panel({
+  style:{
+    position:'bottom-left',
+    padding:'8px'
+  }
+});
+
+[
+ ['Grassy marsh','#f60000'],
+ ['Mangrove Associates','white'],
+ ['Marsh Edges','#66ffe6'],
+ ['Bare Land','#ffda02'],
+ ['Terrestrial vegetation','#2cc301'],
+ ['Buildup areas','#1c0000'],
+ ['Water','#006cff'],
+].forEach(function(item){
+
+  legend.add(
+    ui.Panel([
+      ui.Label('',{
+        backgroundColor:item[1],
+        padding:'8px',
+        margin:'0 8px 0 0',
+        border:'1px solid black'
+      }),
+      ui.Label(item[0])
+    ],
+    ui.Panel.Layout.Flow('horizontal'))
+  );
+
+});
+
+Map.add(legend);
+
+//==============================================================
+// EXPORT VISUALIZE IMAGE
+//==============================================================
+Export.image.toDrive({
+  image: classified.visualize({
+    min: 0,
+    max: 6,
+    palette: [
+      '#f60000',      // Grassy marsh
+      'white',     // Mangrove Associates
+      '#66ffe6',   // Marsh Edges
+      '#ffda02',    // Bare Land
+      '#2cc301',    // Terrestrial vegetation
+      '#1c0000',    // Buildup areas
+      '#006cff'    // Water
+    ]
+  }),
+  description:'Madampe_Classified_VisImage',
+  folder:'GEE_Exports',
+  region: AOI,
+  scale: 10,
+  maxPixels: 1e13,
+  fileFormat:'GeoTIFF'
+});
+
+//=========================================
+// EXPORT RAW CLASSIFIED IMAGE
+// (For Accuracy Assessment)
+//=========================================
+
+Export.image.toDrive({
+  image: classified,
+  description: 'Madampe_Classified_RawImage',
+  folder: 'GEE_Exports',
+  region: AOI,
+  scale: 10,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+//=========================================
+// To have the training data
+//=========================================
+var MadampeTraining = gmPolygons
+  .merge(maPolygons)
+  .merge(mePolygons)
+  .merge(blPolygons)
+  .merge(tvPolygons)
+  .merge(buPolygons)
+  .merge(wPolygons);
+  
+  
+Export.table.toAsset({
+  collection: MadampeTraining,
+  description: 'Madampe_Training',
+  assetId: 'projects/practice-project-1-480007/assets/Madampe_Training'
+});
+
+//=========================================
+// Convert classification to 16-bit integer
+//=========================================
+var classified16 = classified.toInt16();
+
+Export.image.toDrive({
+  image: classified16,
+  description: 'MadampeBasin_16bit',
+  folder: 'GEE_Exports',
+  region: AOI,
+  scale: 10,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+//=========================================
+// Export Shapefile
+//=========================================
+Export.table.toDrive({
+  collection: ee.FeatureCollection(AOI),
+  description: 'AOI_Madampe',
+  fileFormat: 'SHP'
+});
+  

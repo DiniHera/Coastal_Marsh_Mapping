@@ -9,27 +9,21 @@
 ---
 
 ## Description
-
-This repository contains the Google Earth Engine (JavaScript) workflow developed for identifying and spatially mapping coastal salt marsh ecosystems using Sentinel-2 satellite imagery.
+This repository contains the Google Earth Engine (JavaScript) workflow developed for identifying and spatially mapping coastal marsh ecosystems using Sentinel-2 satellite imagery.
 
 ---
 
 ## Study Area
-
-Attanagalu River to Gin River Basins, Sri Lanka
+Attanagalu Oya to Gin River Basins, Sri Lanka
 
 ---
 
 ## Software Used
-
 - Google Earth Engine
-- ArcGIS
-- R
 
 ---
 
 ## Methodology
-
 - Sentinel-2 image preprocessing
 - Spectral index calculation
 - Random Forest classification
@@ -42,7 +36,4 @@ Attanagalu River to Gin River Basins, Sri Lanka
 ## Author
 
 **Dinithi Herath**
-
-Department of Export Agriculture
-
 Uva Wellassa University of Sri Lanka
